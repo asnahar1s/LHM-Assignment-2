@@ -78,7 +78,7 @@ public class LHMSystem {
      * context LHMSystem::requestAppointment(patientId : String, type : AppointmentType) : Appointment
      * pre:  self.patients->exists(p | p.personId = patientId)
      * post: result.patient.appointments->size() = result.patient.appointments@pre->size() + 1
-     * post: result.getType() = type and result.status = AppointmentStatus::CONFIRMED
+     * post: result.type = type and result.status = AppointmentStatus::CONFIRMED
      */
     public Appointment requestAppointment(String patientId, AppointmentType type) {
         Patient patient = patients.get(patientId);
@@ -105,9 +105,10 @@ public class LHMSystem {
     }
 
     /*
-     * context LHMSystem::reviewHistoryAndAllergies(patientId : String) : List(Allergy)
+     * context LHMSystem::reviewHistoryAndAllergies(patientId : String) : Sequence(Allergy)
      * pre:  self.patients->exists(p | p.personId = patientId)
-     * post: result = self.patients->any(p | p.personId = patientId).medicalRecord.allergies
+     * post: result->asSet() =
+     *       self.patients->any(p | p.personId = patientId).medicalRecord.allergies->asSet()
      */
     public List<Allergy> reviewHistoryAndAllergies(String patientId) {
         Patient p = patients.get(patientId);
@@ -118,7 +119,9 @@ public class LHMSystem {
     /*
      * context LHMSystem::allocatePractitioner(appointmentId : String) : Practitioner
      * pre:  self.appointments->exists(a | a.appointmentId = appointmentId)
-     * post: result->notEmpty() implies (appointment.practitioner = result and result.isAvailable()@pre)
+     * post: let ap : Appointment = self.appointments->any(a | a.appointmentId = appointmentId) in
+     *       (not result.oclIsUndefined()) implies
+     *       (ap.practitioner = result and result.isAvailable@pre())
      */
     public Optional<Practitioner> allocatePractitioner(String appointmentId) {
         Appointment a = appointments.get(appointmentId);
@@ -148,7 +151,13 @@ public class LHMSystem {
         return startTreatmentCourse(patientId, practitionerId, duration, null);
     }
 
-    /** Same as above, and also links the appointment that "starts" the course (Assignment 1 association). */
+    /*
+     * Same as above, and also links the appointment that "starts" the course (Assignment 1 association).
+     * context LHMSystem::startTreatmentCourse(patientId : String, practitionerId : String,
+     *                                         duration : Integer, appointmentId : String) : TreatmentCourse
+     * pre:  appointmentId <> null implies self.appointments->exists(a | a.appointmentId = appointmentId)
+     * post: appointmentId <> null implies result.appointment.appointmentId = appointmentId
+     */
     public TreatmentCourse startTreatmentCourse(String patientId, String practitionerId, int duration, String appointmentId) {
         Patient patient = patients.get(patientId);
         Contract.require(patient != null, "patient must exist");
@@ -171,8 +180,10 @@ public class LHMSystem {
 
     /*
      * context LHMSystem::addItem(courseId : String, item : TreatmentItem)
-     * pre:  course.status = CourseStatus::PENDING and item->notEmpty()
-     * post: course.items->size() = course.items@pre->size() + 1
+     * pre:  let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.status = CourseStatus::PENDING and not item.oclIsUndefined()
+     * post: let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.items->size() = c.items@pre->size() + 1
      */
     public void addItem(String courseId, TreatmentItem item) {
         TreatmentCourse c = courses.get(courseId);
@@ -185,11 +196,18 @@ public class LHMSystem {
 
     /*
      * context LHMSystem::estimateCost(courseId : String) : CostEstimate
-     * pre:  course.items->notEmpty()
-     * post: result.baseAmount = course.items->collect(calculateCost())->sum()
-     * post: (course.patient.insured and policy.verify()) implies result.surcharge = result.baseAmount * policy.surchargeRate
-     * post: not (course.patient.insured and policy.verify()) implies result.surcharge = 0
-     * post: course.estimates->size() = course.estimates@pre->size() + 1
+     * pre:  let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.items->notEmpty()
+     * post: let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       result.baseAmount = c.items->collect(i | i.calculateCost())->sum()
+     *       and result.total = result.baseAmount + result.surcharge
+     *       and c.estimates->size() = c.estimates@pre->size() + 1
+     *       and c.estimates->last() = result
+     * post: let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       let p : InsurancePolicy = c.patient.insurancePolicy in
+     *       ((not p.oclIsUndefined() and p.verify()) implies
+     *            (result.surcharge = result.baseAmount * p.surchargeRate and c.fundedBy = p))
+     *       and ((p.oclIsUndefined() or not p.verify()) implies result.surcharge = 0)
      */
     public CostEstimate estimateCost(String courseId) {
         TreatmentCourse c = courses.get(courseId);
@@ -217,7 +235,9 @@ public class LHMSystem {
     /*
      * context LHMSystem::verifyInsurance(policyNumber : String) : Real
      * pre:  policyNumber <> null and policyNumber <> ''
-     * post: result = the surcharge rate of the verified policy, or 0.0 if there is no valid policy
+     * post: let v : Set(Patient) = self.patients->select(p | not p.insurancePolicy.oclIsUndefined()
+     *           and p.insurancePolicy.policyNumber = policyNumber and p.insurancePolicy.verify())->asSet() in
+     *       result = if v->isEmpty() then 0.0 else v->any(true).insurancePolicy.surchargeRate endif
      */
     public double verifyInsurance(String policyNumber) {
         Contract.require(policyNumber != null && !policyNumber.isBlank(), "policyNumber must not be blank");
@@ -232,8 +252,10 @@ public class LHMSystem {
 
     /*
      * context LHMSystem::confirmEstimate(courseId : String)
-     * pre:  course.status = CourseStatus::PENDING and course.estimates->notEmpty() and course.assignments->notEmpty()
-     * post: course.status = CourseStatus::ACTIVE and course.estimates->last().agreed
+     * pre:  let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.status = CourseStatus::PENDING and c.estimates->notEmpty() and c.assignments->notEmpty()
+     * post: let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.status = CourseStatus::ACTIVE and c.estimates->last().agreed
      */
     public void confirmEstimate(String courseId) {
         TreatmentCourse c = courses.get(courseId);
@@ -248,8 +270,10 @@ public class LHMSystem {
 
     /*
      * context LHMSystem::cancelCourse(courseId : String)
-     * pre:  course.status = CourseStatus::PENDING
-     * post: course.status = CourseStatus::CANCELLED
+     * pre:  let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.status = CourseStatus::PENDING
+     * post: let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.status = CourseStatus::CANCELLED
      */
     public void cancelCourse(String courseId) {
         TreatmentCourse c = courses.get(courseId);
@@ -261,8 +285,11 @@ public class LHMSystem {
 
     /*
      * context LHMSystem::referToOtherHospital(courseId : String, hospital : String) : Referral
-     * pre:  course.status = CourseStatus::PENDING and self.hospitals->exists(h | h.name = hospital and h.acceptReferral())
-     * post: course.status = CourseStatus::REFERRED and course.referral = result and result.submitted
+     * pre:  let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.status = CourseStatus::PENDING
+     *       and self.hospitals->exists(h | h.name = hospital and h.acceptReferral())
+     * post: let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       c.status = CourseStatus::REFERRED and c.referral = result and result.submitted
      */
     public Referral referToOtherHospital(String courseId, String hospital) {
         TreatmentCourse c = courses.get(courseId);
@@ -280,8 +307,11 @@ public class LHMSystem {
 
     /*
      * context LHMSystem::sendNotification(courseId : String, kind : String)
-     * pre:  kind = 'confirmation' implies course.status = CourseStatus::ACTIVE
-     * pre:  kind = 'referral' implies course.status = CourseStatus::REFERRED
+     * pre:  let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       not c.oclIsUndefined() and Set{'confirmation','referral'}->includes(kind)
+     * pre:  let c : TreatmentCourse = self.courses->any(x | x.courseId = courseId) in
+     *       (kind = 'confirmation' implies c.status = CourseStatus::ACTIVE)
+     *       and (kind = 'referral' implies c.status = CourseStatus::REFERRED)
      * post: self.notifications->size() = self.notifications@pre->size() + 1
      */
     public void sendNotification(String courseId, String kind) {
@@ -309,8 +339,8 @@ public class LHMSystem {
     }
 
     /*
-     * context LHMSystem::listTreatmentCourses() : List(TreatmentCourse)
-     * post: result = self.courses
+     * context LHMSystem::listTreatmentCourses() : Sequence(TreatmentCourse)
+     * post: result->asSet() = self.courses->asSet()
      */
     public List<TreatmentCourse> listTreatmentCourses() {
         return Collections.unmodifiableList(new ArrayList<>(courses.values()));
